@@ -1,3 +1,10 @@
+## Fork 同步记录 · 2026-12-22
+
+- 同步前的 Fork 提交为 [`0fd1cd14130cbd99a808dc2613c27005541673a0`](https://github.com/pola-rs/polars/commit/0fd1cd14130cbd99a808dc2613c27005541673a0)。
+- 当前基于正式发布版 py-2.2.0，对应提交为 [`08b2814ce6386c0efe0fea512912353f42a8b7b6`](https://github.com/pola-rs/polars/commit/08b2814ce6386c0efe0fea512912353f42a8b7b6)。
+
+----
+
 <h1 align="center">
   <a href="https://pola.rs">
     <img src="https://raw.githubusercontent.com/pola-rs/polars-static/master/banner/polars_github_banner.svg" alt="Polars logo">
