@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection
 
     import pyiceberg.expressions
     import pyiceberg.table
-    from pyiceberg.manifest import DataFile
+    from pyiceberg.manifest import DataFile, ManifestFile
     from pyiceberg.schema import Schema
     from pyiceberg.table import FileScanTask
 
@@ -20,8 +22,24 @@ if TYPE_CHECKING:
     from polars.lazyframe import LazyFrame
 
 
+@dataclass(frozen=True)
+class _WriteBase:
+    """What a write reads and commits onto: branch `branch` of `table`."""
+
+    table: pyiceberg.table.Table
+    branch: str
+    # The branch head the rows are read from; None for an empty table's main.
+    snapshot_id: int | None
+
+    @classmethod
+    def of(cls, table: pyiceberg.table.Table, branch: str) -> _WriteBase:
+        """The base at the head of `branch` in `table`'s loaded metadata."""
+        snapshot = table.metadata.snapshot_by_name(branch)
+        return cls(table, branch, None if snapshot is None else snapshot.snapshot_id)
+
+
 def _delete_whole_files(
-    table: pyiceberg.table.Table,
+    base: _WriteBase,
     delete_filter: pyiceberg.expressions.BooleanExpression,
     *,
     refused: str,
@@ -45,9 +63,11 @@ def _delete_whole_files(
 
     from polars.io.iceberg._sink import (
         _SINK_UUID_PROPERTY,
+        _already_committed,
         _AlreadyCommitted,
+        _check_branch,
         _copy_table_state,
-        _raise_if_spec_changed,
+        _raise_if_base_changed,
         _sink_transaction,
         _SinkCatalog,
     )
@@ -57,6 +77,8 @@ def _delete_whole_files(
     commit_uuid = str(uuid.uuid4())
     properties = {_SINK_UUID_PROPERTY: commit_uuid}
 
+    table = base.table
+    check = partial(_check_branch, branch=base.branch)
     catalog = _SinkCatalog(table.catalog, commit_uuid, verbose=False)
     wrapped = Table(
         table.name(),
@@ -69,10 +91,17 @@ def _delete_whole_files(
     spec_id = table.metadata.default_spec_id
     try:
         try:
-            with _sink_transaction(wrapped, commit_uuid, spec_id) as tx:
+            with _sink_transaction(
+                wrapped,
+                commit_uuid,
+                spec_id,
+                check=check,
+            ) as tx:
                 # files whose rows all match, from column statistics; not a `with`:
                 # committed only if no file needs a rewrite
-                delete = tx.update_snapshot(snapshot_properties=properties).delete()
+                delete = tx.update_snapshot(
+                    snapshot_properties=properties, branch=base.branch
+                ).delete()
                 delete.delete_by_predicate(delete_filter)
                 try:
                     rewrite = delete.rewrites_needed
@@ -85,11 +114,18 @@ def _delete_whole_files(
                     delete._clean_all_uncommitted()
                     return False
                 delete.commit()
-        except (_AlreadyCommitted, CommitStateUnknownException, ValidationException):
+            # With nothing to commit, PyIceberg only refreshed the table.
+            if not _already_committed(wrapped.metadata, commit_uuid):
+                check(wrapped.metadata)
+        except _AlreadyCommitted:
+            raise
+        except ValidationException:
+            # refreshed by a retry: a rerun with the caller's table deletes from it
+            _copy_table_state(wrapped, table)
             raise
         except Exception as error:
             if isinstance(error, CommitFailedException):
-                _raise_if_spec_changed(table, spec_id, error)
+                _raise_if_base_changed(table, spec_id, error, check=check)
             # a failure after a commit request, not of it: did the commit land?
             _copy_table_state(catalog.landed_after(table, error), table)
             return True
@@ -107,7 +143,7 @@ def _delete_whole_files(
 
 
 def _delete_rows(
-    table: pyiceberg.table.Table,
+    base: _WriteBase,
     delete_filter: pyiceberg.expressions.BooleanExpression,
     predicate: Expr,
     storage_options: StorageOptionsDict | None,
@@ -129,18 +165,18 @@ def _delete_rows(
     from polars.io.iceberg._sink import _ReplaceFiles
     from polars.io.iceberg.functions import _scan_iceberg_files
 
-    if _delete_whole_files(table, delete_filter, refused=refused, unknown=unknown):
+    if _delete_whole_files(base, delete_filter, refused=refused, unknown=unknown):
         return
 
     partial: list[FileScanTask] = []
     try:
         if delete_filter == AlwaysTrue():
             # every file goes, also one whose row count was not recorded
-            removed = _live_data_files(table)
+            removed = _live_data_files(base)
         else:
             whole, partial = _matching_files(
-                table,
-                _candidate_tasks(table, delete_filter),
+                base.table,
+                _candidate_tasks(base, delete_filter),
                 predicate,
                 storage_options,
             )
@@ -153,17 +189,18 @@ def _delete_rows(
     replace = _ReplaceFiles(
         data_files=removed,
         conflict_filter=delete_filter,
-        schema_id=table.metadata.current_schema_id,
-        spec_id=table.metadata.default_spec_id,
+        snapshot_id=base.snapshot_id,
+        schema_id=base.table.metadata.current_schema_id,
+        spec_id=base.table.metadata.default_spec_id,
         isolation="delete",
     )
     rows = (
-        _scan_iceberg_files(table, partial, storage_options).remove(predicate)
+        _scan_iceberg_files(base.table, partial, storage_options).remove(predicate)
         if partial
         else None
     )
     try:
-        _write_rows(table, rows, "append", storage_options, replace=replace)
+        _write_rows(base, rows, "append", storage_options, replace=replace)
     except CommitStateUnknownException as error:
         error.add_note(unknown)
         raise
@@ -202,19 +239,25 @@ def _matching_files(
     return whole, partial
 
 
-def _live_data_files(table: pyiceberg.table.Table) -> list[DataFile]:
-    """The data files of `table`'s current snapshot, read from its manifests."""
+def _live_data_files(base: _WriteBase) -> list[DataFile]:
+    """The data files of `base`'s snapshot, read from its manifests."""
     from pyiceberg.manifest import ManifestContent
+    from pyiceberg.utils.concurrent import ExecutorFactory
 
-    snapshot = table.current_snapshot()
-    if snapshot is None:
+    if base.snapshot_id is None:
         return []
-    return [
-        entry.data_file
-        for manifest in snapshot.manifests(table.io)
-        if manifest.content == ManifestContent.DATA
-        for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=True)
-    ]
+    io = base.table.io
+    snapshot = base.table.metadata.snapshot_by_id(base.snapshot_id)
+    assert snapshot is not None
+
+    def live(manifest: ManifestFile) -> list[DataFile]:
+        return [
+            e.data_file for e in manifest.fetch_manifest_entry(io, discard_deleted=True)
+        ]
+
+    manifests = [m for m in snapshot.manifests(io) if m.content == ManifestContent.DATA]
+    files = ExecutorFactory.get_or_create().map(live, manifests)
+    return [data_file for entries in files for data_file in entries]
 
 
 def _pruning_filter(
@@ -235,17 +278,20 @@ def _pruning_filter(
 
 
 def _classify_files(
-    table: pyiceberg.table.Table,
+    base: _WriteBase,
     row_filter: pyiceberg.expressions.BooleanExpression,
     *,
     whole_partitions: Collection[Any] = (),
+    may_hold: Callable[[DataFile], bool] | None = None,
+    prove_whole: bool = True,
 ) -> tuple[list[DataFile], set[str]]:
     """
-    Classify the live data files of `table` from metadata only.
+    Classify the live data files of `base` from metadata only.
 
     Returns the files whose rows all match `row_filter` (of `_exact_filter`), and the
     paths of the files that may hold a match. Files of the default spec whose partition
-    is in `whole_partitions` match whole.
+    is in `whole_partitions` match whole. Files that `may_hold` refuses hold no match.
+    Without `prove_whole`, statistics prove no file whole.
     """
     from pyiceberg.expressions.visitors import (
         _InclusiveMetricsEvaluator,
@@ -255,6 +301,7 @@ def _classify_files(
     )
     from pyiceberg.schema import Schema
 
+    table = base.table
     schema = table.schema()
     prune = _pruning_filter(table, row_filter)
     # private in PyIceberg 0.12, as its planning uses them
@@ -263,6 +310,13 @@ def _classify_files(
     ).eval
     inclusive = _InclusiveMetricsEvaluator(schema, prune, case_sensitive=True).eval
     partition_evaluators: dict[int, Any] = {}
+
+    def matches_whole(data_file: DataFile) -> bool:
+        try:
+            return strict(data_file)
+        except ValueError:
+            # PyIceberg cannot compare the bounds of struct fields: read the file.
+            return False
 
     float_partitions = _float_identity_partitions(table)
 
@@ -288,14 +342,16 @@ def _classify_files(
 
     default_spec_id = table.metadata.default_spec_id
     whole, may_match = [], set()
-    for data_file in _live_data_files(table):
+    for data_file in _live_data_files(base):
         if data_file.spec_id == default_spec_id and data_file.partition in (
             whole_partitions
         ):
             whole.append(data_file)
+        elif may_hold is not None and not may_hold(data_file):
+            continue
         elif not partition_may_match(data_file) or not inclusive(data_file):
             continue
-        elif strict(data_file):
+        elif prove_whole and matches_whole(data_file):
             whole.append(data_file)
         else:
             may_match.add(data_file.file_path)
@@ -349,54 +405,67 @@ def _strict_filter(
 
 
 def _candidate_tasks(
-    table: pyiceberg.table.Table, row_filter: pyiceberg.expressions.BooleanExpression
+    base: _WriteBase, row_filter: pyiceberg.expressions.BooleanExpression
 ) -> list[FileScanTask]:
-    """The scan tasks of `table`'s files that may hold a row matching `row_filter`.
+    """The scan tasks of `base`'s files that may hold a row matching `row_filter`.
 
     Each with all its delete files: planning with a filter also drops the delete files
     whose rows can't match it, which a rewrite of the whole file needs.
     """
     from pyiceberg.manifest import ManifestContent
 
-    tasks = _filtered_tasks(table, row_filter)
-    snapshot = table.current_snapshot()
-    if not tasks or snapshot is None:
+    from polars.io.iceberg._planning import plan_files
+
+    tasks = _filtered_tasks(base, row_filter)
+    if not tasks or base.snapshot_id is None:
         return tasks
+    table = base.table
+    snapshot = table.metadata.snapshot_by_id(base.snapshot_id)
+    assert snapshot is not None
     # delete files are in delete manifests (spec), the summary's totals can be wrong
     manifests = snapshot.manifests(table.io)
     if all(m.content != ManifestContent.DELETES for m in manifests):
         return tasks
-    complete = {t.file.file_path: t for t in table.scan().plan_files()}
+    scan = table.scan(snapshot_id=base.snapshot_id)
+    complete = {t.file.file_path: t for t in plan_files(scan)}
     return [complete[t.file.file_path] for t in tasks]
 
 
 def _filtered_tasks(
-    table: pyiceberg.table.Table, row_filter: pyiceberg.expressions.BooleanExpression
+    base: _WriteBase, row_filter: pyiceberg.expressions.BooleanExpression
 ) -> list[FileScanTask]:
-    """`table`'s scan tasks pruned by `row_filter`, where PyIceberg can do that."""
+    """`base`'s scan tasks pruned by `row_filter`, where PyIceberg can do that."""
+    from polars.io.iceberg._planning import plan_files
+
+    table, snapshot_id = base.table, base.snapshot_id
+    if snapshot_id is None:
+        return []
     if _float_identity_partitions(table):
-        return list(table.scan().plan_files())
+        return plan_files(table.scan(snapshot_id=snapshot_id))
     try:
-        return list(
-            table.scan(row_filter=_pruning_filter(table, row_filter)).plan_files()
-        )
+        pruning = _pruning_filter(table, row_filter)
+        return plan_files(table.scan(row_filter=pruning, snapshot_id=snapshot_id))
     except TypeError:
         # PyIceberg's residual evaluator compares null partition values (eg: under OR)
-        return list(table.scan().plan_files())
+        return plan_files(table.scan(snapshot_id=snapshot_id))
 
 
 def _write_rows(
-    table: pyiceberg.table.Table,
+    base: _WriteBase,
     lf: LazyFrame | None,
     mode: Literal["append", "overwrite"],
     storage_options: StorageOptionsDict | None,
     *,
+    overwrite_filter: pyiceberg.expressions.BooleanExpression | None = None,
+    partition_overwrite: Literal["dynamic"] | None = None,
     replace: _ReplaceFiles | None = None,
+    require_empty_table: bool = False,
 ) -> None:
-    """Write the rows of `lf` to `table` in one commit, leaving no files on failure.
+    """Write `lf`'s rows to `base`'s branch in one commit, leaving no files on failure.
 
     With `replace`, the commit replaces those data files with the written ones; with no
-    `lf`, it only removes them.
+    `lf`, it only removes them. With `require_empty_table`, it refuses a table another
+    writer committed to.
     """
     from pyiceberg.exceptions import CommitStateUnknownException
 
@@ -405,8 +474,15 @@ def _write_rows(
     state = None
     try:
         state = IcebergSinkState.new(
-            table, mode=mode, storage_options=storage_options, replace_files=replace
+            base.table,
+            mode=mode,
+            overwrite_filter=overwrite_filter,
+            partition_overwrite=partition_overwrite,
+            storage_options=storage_options,
+            replace_files=replace,
+            branch=base.branch,
         )
+        state.require_empty_table = require_empty_table
         if lf is None:
             state.commit([])
         else:
@@ -420,7 +496,12 @@ def _write_rows(
             )
         raise
     except Exception as error:
-        if state is not None and (remaining := state.remove_written_files()):
+        # without rows, nothing was written
+        if (
+            state is not None
+            and lf is not None
+            and (remaining := state.remove_written_files())
+        ):
             error.add_note(f"data files may remain under '{remaining}'")
         raise
 
@@ -555,7 +636,7 @@ def _filter_predicate(
         NotNull,
         Or,
     )
-    from pyiceberg.types import DoubleType, FloatType
+    from pyiceberg.types import BinaryType, DoubleType, FixedType, FloatType
 
     import polars as pl
     from polars.io.iceberg._sink import _iceberg_source_expr
@@ -600,7 +681,8 @@ def _filter_predicate(
             return found if isinstance(bound, BoundIn) else ~found
         v = pl.lit(*_value(field.field_type, bound.literal.value))
         if isinstance(bound, (BoundStartsWith, BoundNotStartsWith)):
-            found = c.str.starts_with(v)
+            is_binary = isinstance(field.field_type, (BinaryType, FixedType))
+            found = c.bin.starts_with(v) if is_binary else c.str.starts_with(v)
             return found if isinstance(bound, BoundStartsWith) else ~found
         compare = {
             BoundEqualTo: c.__eq__,

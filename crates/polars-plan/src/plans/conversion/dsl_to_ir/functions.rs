@@ -1,4 +1,6 @@
 use polars_arrow::legacy::error::PolarsResult;
+#[cfg(feature = "cutqcut")]
+use polars_core::chunked_array::ops::binning;
 use polars_core::utils::{SuperTypeFlags, try_get_supertype, try_get_supertype_with_options};
 use polars_utils::arena::Node;
 use polars_utils::format_pl_smallstr;
@@ -82,7 +84,6 @@ pub(super) fn convert_functions(
                             "arr.to_struct() number of field names provided ({fields_len})
                             does not match width of input ({width})."
                         );
-
                         fields
                     } else {
                         (0..width)
@@ -174,6 +175,39 @@ pub(super) fn convert_functions(
                 M::Get => IM::Get { needle_cast: None },
             })
         },
+        #[cfg(feature = "dtype-union")]
+        F::UnionExpr(f) => I::UnionExpr(match f {
+            UnionFunction::Tag => IRUnionFunction::Tag,
+            UnionFunction::Field(name) => IRUnionFunction::Field(name),
+            UnionFunction::Value {
+                variant,
+                dtype: Some(dtype),
+            } => {
+                let dtype = dtype.into_datatype(ctx.schema)?;
+                let DataType::Union(fields) = &dtype else {
+                    polars_bail!(InvalidOperation: "`pl.union_value` requires a Union dtype, got `{dtype}`");
+                };
+                fields.try_index_of(&variant)?;
+                IRUnionFunction::Value { dtype, variant }
+            },
+            UnionFunction::Value {
+                variant,
+                dtype: None,
+            } => {
+                let value = e[0]
+                    .dtype(ctx.schema, ctx.arena)?
+                    .clone()
+                    .materialize_unknown(false)?;
+                let dtype = DataType::try_new_union([Field::new(variant.clone(), value.clone())])
+                    .map_err(|_| {
+                    polars_err!(
+                        InvalidOperation: "a variant cannot have dtype `{value}`; pass the \
+                        Union dtype to `pl.union_value` with `dtype=`"
+                    )
+                })?;
+                IRUnionFunction::Value { dtype, variant }
+            },
+        }),
         #[cfg(feature = "dtype-extension")]
         F::Extension(extension_function) => {
             use ExtensionFunction as E;
@@ -241,7 +275,7 @@ pub(super) fn convert_functions(
                 #[cfg(feature = "dtype-array")]
                 L::ToArray(v) => IL::ToArray(v),
                 #[cfg(feature = "list_to_struct")]
-                L::ToStruct(list_to_struct_args) => IL::ToStruct(list_to_struct_args),
+                L::ToStruct(names) => IL::ToStruct(names),
                 #[cfg(feature = "dtype-map")]
                 L::ToMap => IL::ToMap,
             })
@@ -307,6 +341,7 @@ pub(super) fn convert_functions(
                 S::LenBytes => IS::LenBytes,
                 S::LenChars => IS::LenChars,
                 S::FromCodePoint => IS::FromCodePoint,
+                S::ToCodePoint => IS::ToCodePoint,
                 S::Lowercase => IS::Lowercase,
                 #[cfg(feature = "extract_jsonpath")]
                 S::JsonDecode(dtype) => IS::JsonDecode(dtype.into_datatype(ctx.schema)?),
@@ -658,7 +693,11 @@ pub(super) fn convert_functions(
         #[cfg(feature = "index_of")]
         F::IndexOf => I::IndexOf,
         #[cfg(feature = "search_sorted")]
-        F::SearchSorted { side, descending } => I::SearchSorted { side, descending },
+        F::SearchSorted { side, descending } => I::SearchSorted {
+            side,
+            descending,
+            returns_scalar: e.get(1).is_some_and(|value| value.is_scalar(ctx.arena)),
+        },
         #[cfg(feature = "range")]
         F::Range(range_function) => I::Range(match range_function {
             RangeFunction::IntRange { step, dtype } => {
@@ -1011,6 +1050,7 @@ pub(super) fn convert_functions(
             ));
         },
         F::TruncArith(op) => I::TruncArith(op),
+        F::RaiseError => I::RaiseError,
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => I::RoundSF { digits },
         #[cfg(feature = "round_series")]
@@ -1126,7 +1166,7 @@ pub(super) fn convert_functions(
                                         e[0] = ExprIR::new(node, e[0].output_name_inner().clone());
                                     }
 
-                                    input_breaks.cast(&supertype)?
+                                    binning::cast_breaks(&input_breaks, &supertype, right_closed)?
                                 } else {
                                     // Take care to not convert Enum to String.
                                     input_breaks.strict_cast(&input_dtype)?

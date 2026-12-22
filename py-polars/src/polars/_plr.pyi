@@ -5,7 +5,7 @@ from typing import Any, Literal, TypeAlias, overload
 
 from numpy.typing import NDArray
 
-from polars._typing import ArrowSchemaExportable
+from polars._typing import ArrowSchemaExportable, RowLineageColumns
 from polars.io.delta._sink import DeltaSinkState
 from polars.io.iceberg._sink import IcebergSinkState
 from polars.io.scan_options._options import ScanOptions
@@ -55,7 +55,7 @@ StartBy: TypeAlias = Literal[
     "sunday",
 ]
 ClosedWindow: TypeAlias = Literal["left", "right", "both", "none"]
-RoundMode: TypeAlias = Literal["half_to_even", "half_away_from_zero"]
+RoundMode: TypeAlias = Literal["half_to_even", "half_away_from_zero", "to_zero"]
 CsvEncoding: TypeAlias = Literal["utf8", "utf8-lossy"]
 IpcCompression: TypeAlias = Literal["uncompressed", "lz4", "zstd"]
 JoinType: TypeAlias = Literal["inner", "left", "right", "full", "semi", "anti", "cross"]
@@ -858,6 +858,7 @@ class PyLazyFrame:
         include_file_paths: str | None,
         cloud_options: dict[str, Any] | None,
         credential_provider: Any | None,
+        extra_columns: Literal["ignore", "raise"] | None,
     ) -> PyLazyFrame: ...
     @staticmethod
     def new_from_csv(
@@ -2029,6 +2030,7 @@ class PyExpr:
     def str_normalize(self, form: UnicodeForm) -> PyExpr: ...
     def str_reverse(self) -> PyExpr: ...
     def str_from_code_point(self) -> PyExpr: ...
+    def str_to_code_point(self) -> PyExpr: ...
     def str_pad_start(self, length: PyExpr, fill_char: str) -> PyExpr: ...
     def str_pad_end(self, length: PyExpr, fill_char: str) -> PyExpr: ...
     def str_zfill(self, length: PyExpr) -> PyExpr: ...
@@ -2112,6 +2114,14 @@ class PyExpr:
     def map_contains_key(self, key: PyExpr) -> PyExpr: ...
     def map_get(self, key: PyExpr) -> PyExpr: ...
 
+    # union
+    def union_tag(self) -> PyExpr: ...
+    def union_field(self, name: str) -> PyExpr: ...
+    def union_value(self, variant: str, dtype: PyDataTypeExpr | None) -> PyExpr: ...
+    def union_match(
+        self, arms: Sequence[tuple[str, PyExpr]], default: PyExpr | None
+    ) -> PyExpr: ...
+
     # extension
     def ext_to(self, dtype: PyDataTypeExpr) -> PyExpr: ...
     def ext_storage(self) -> PyExpr: ...
@@ -2188,6 +2198,8 @@ class PySelector:
     def struct_() -> PySelector: ...
     @staticmethod
     def map() -> PySelector: ...
+    @staticmethod
+    def union_dtype() -> PySelector: ...
     @staticmethod
     def integer() -> PySelector: ...
     @staticmethod
@@ -2522,6 +2534,18 @@ def _parquet_metadata_pruned_json(
     path: str, projection: pylist[str], predicate: pylist[str]
 ) -> str: ...
 
+class _DeltaMalformedTableError(ComputeError): ...
+
+def _delta_plugin_plan(
+    *,
+    table_uri: str,
+    version: int | None,
+    timestamp_ms: int | None,
+    storage_options: Any,
+    verbose: bool,
+    credential_provider: Any | None = None,
+) -> tuple[dict[str, Any], dict[str, DataType], PyDataFrame]: ...
+
 # I/O plugin IDs (capsule names) this build can call.
 _IO_PLUGIN_IDS: pylist[str]
 
@@ -2546,7 +2570,19 @@ def _iceberg_plugin_scan(
     cast_options: Any,
     metadata_cache: PyIcebergMetadataFileCache | None,
     metadata_cache_scope: str | None,
+    schema_id: int | None = None,
+    row_lineage: RowLineageColumns | None = None,
 ) -> PyLazyFrame: ...
+
+# Testing only: the `files` rows of an `iceberg.v2` plan.
+def _iceberg_plugin_files_for_testing(
+    capsule: Any,
+    *,
+    metadata_location: str,
+    snapshot_id: int | None,
+    row_filter: str | None,
+    filter_columns: pylist[str] | None,
+) -> PyDataFrame: ...
 
 class PyIcebergMetadataFileCache:
     def __init__(self, max_bytes: int) -> None: ...
@@ -2575,6 +2611,7 @@ def get_trim_decimal_zeros() -> bool | None: ...
 def dtype_str_repr(dtype: Any) -> str: ...
 def register_plugin_function(
     plugin_path: str,
+    plugin_module: str | None,
     function_name: str,
     args: Sequence[PyExpr],
     kwargs: Sequence[int],
@@ -2784,10 +2821,15 @@ class PyCatalogRead:
     def version(self) -> tuple[str, int | str] | None: ...
     @property
     def key(self) -> pylist[str]: ...
+    @property
+    def ref_suffix(self) -> tuple[str, str, pylist[str]] | None: ...
+    @property
+    def ref_spellings_differ(self) -> bool: ...
 
 class PySQLContext:
     @staticmethod
     def new(allow_file_reads: bool, allow_file_writes: bool) -> PySQLContext: ...
+    def set_single_statement(self) -> None: ...
     def execute(
         self, query: str, params: pylist[Any] | dict[str, Any] | None = None
     ) -> PyLazyFrame: ...
@@ -2808,6 +2850,12 @@ class PySQLContext:
         tables: pylist[tuple[pylist[str], PyLazyFrame]],
         params: pylist[Any] | dict[str, Any] | None = None,
     ) -> PyLazyFrame: ...
+    def resolve(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        params: pylist[Any] | dict[str, Any] | None = None,
+    ) -> tuple[str, Any]: ...
     def catalog_delete_predicate(
         self, query: str, tables: pylist[tuple[pylist[str], PyLazyFrame]]
     ) -> PyExpr: ...

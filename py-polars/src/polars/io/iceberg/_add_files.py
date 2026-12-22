@@ -111,7 +111,6 @@ def add_files(
         ValidationException,
     )
     from pyiceberg.table import Table, TableProperties
-    from pyiceberg.table.update import AssertCurrentSchemaId
     from pyiceberg.utils.concurrent import ExecutorFactory
 
     from polars.exceptions import DuplicateError
@@ -176,11 +175,6 @@ def add_files(
             schema_id=schema.schema_id,
             check=same_mapping,
         ) as tx:
-            # the files were checked against this schema
-            tx._stage(
-                (),
-                (AssertCurrentSchemaId(current_schema_id=schema.schema_id),),  # type: ignore[call-arg]
-            )
             # files without field ids are read through the name mapping
             if sets_mapping:
                 tx.set_properties({mapping_key: new_mapping})
@@ -196,13 +190,14 @@ def add_files(
     except _AlreadyCommitted as error:
         _copy_table_state(error.table, table)
         return _counts(table, commit_uuid)
-    except CommitStateUnknownException:
-        raise
+    except CommitStateUnknownException as error:
+        _copy_table_state(catalog.landed_after(table, error), table)
+        return _counts(table, commit_uuid)
     except Exception as error:
         # not the last request's own refusal: did the append commit?
         if catalog._snapshot_ids and error is not catalog._raised:
-            if _landed(table, commit_uuid):
-                table.refresh()
+            if (current := _landed(table, commit_uuid)) is not None:
+                _copy_table_state(current, table)
                 return _counts(table, commit_uuid)
             if not isinstance(catalog._raised, CommitFailedException):
                 msg = "a failed Iceberg commit may still land"
@@ -220,7 +215,7 @@ def add_files(
         if (
             sets_mapping
             and error is catalog._raised
-            and not isinstance(error, CommitFailedException)
+            and not isinstance(error, (CommitFailedException, ValidationException))
         ):
             error.add_note(
                 f"add_files also set the name mapping of table '{name}' "

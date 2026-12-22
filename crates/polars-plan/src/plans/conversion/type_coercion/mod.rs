@@ -170,7 +170,8 @@ impl OptimizationRule for TypeCoercionRule {
                             Ok(false) => {
                                 return Ok(Some(expr_arena.get(input_expr).clone()));
                             },
-                            Ok(true) => {
+                            // The policy accepts any unknown dtype, so the cast may be lossy.
+                            Ok(true) if !cast_from.contains_unknown() => {
                                 let options = if cast_from.is_primitive_numeric()
                                     && cast_to.is_primitive_numeric()
                                 {
@@ -191,7 +192,7 @@ impl OptimizationRule for TypeCoercionRule {
                                 );
                             },
 
-                            Err(_) => {},
+                            Ok(true) | Err(_) => {},
                         }
                     }
                 }
@@ -202,6 +203,32 @@ impl OptimizationRule for TypeCoercionRule {
                 input,
                 maintain_order: _,
             }) => inline_implode(input, expr_arena)?,
+            AExpr::Explode {
+                expr: input,
+                options: _,
+            } => {
+                let (_, dtype) = unpack!(get_aexpr_and_type(expr_arena, input, schema));
+                polars_ensure!(
+                    !matches!(dtype, DataType::Unknown(UnknownKind::Any)),
+                    opq = explode,
+                    dtype
+                );
+                if dtype.is_list() || dtype.is_array() {
+                    return Ok(None);
+                }
+                // Prevent exploded non-explodable scalars from broadcasting.
+                if is_scalar_ae(input, expr_arena) {
+                    let offset = expr_arena.add(AExpr::Literal(LiteralValue::new_idxsize(0)));
+                    let length = expr_arena.add(AExpr::Literal(LiteralValue::new_idxsize(1)));
+                    Some(AExpr::Slice {
+                        input,
+                        offset,
+                        length,
+                    })
+                } else {
+                    Some(expr_arena.get(input).clone())
+                }
+            },
             AExpr::Ternary {
                 truthy: truthy_node,
                 falsy: falsy_node,
@@ -482,6 +509,38 @@ impl OptimizationRule for TypeCoercionRule {
 
                 Some(out)
             },
+            // `Null`s and dynamic literals take the variant's dtype; other values must match it.
+            #[cfg(feature = "dtype-union")]
+            AExpr::Function {
+                function:
+                    IRFunctionExpr::UnionExpr(IRUnionFunction::Value {
+                        ref dtype,
+                        ref variant,
+                    }),
+                ref input,
+                options,
+            } => {
+                let DataType::Union(fields) = dtype else {
+                    unreachable!()
+                };
+                let to = fields.variant(fields.try_index_of(variant)?).dtype();
+                let from = try_get_dtype(expr_arena, input[0].node(), schema)?;
+                if &from == to || !union_value_fits(&from, to) {
+                    return Ok(None);
+                }
+                let to = to.clone();
+                let function = IRFunctionExpr::UnionExpr(IRUnionFunction::Value {
+                    dtype: dtype.clone(),
+                    variant: variant.clone(),
+                });
+                let mut input = input.clone();
+                cast_expr_ir(&mut input[0], &from, &to, expr_arena, CastOptions::Strict)?;
+                Some(AExpr::Function {
+                    function,
+                    input,
+                    options,
+                })
+            },
             // Map lookup must work without the `is_in` feature.
             #[cfg(feature = "dtype-map")]
             AExpr::Function {
@@ -582,8 +641,7 @@ impl OptimizationRule for TypeCoercionRule {
                     options,
                 })
             },
-            // shift and fill should only cast left and fill value to super type.
-            // @3.0: Raise a type error instead of upcasting the input.
+            // Not in the generic function path, as `n` must not be cast.
             AExpr::Function {
                 function: IRFunctionExpr::ShiftAndFill,
                 ref input,
@@ -591,15 +649,23 @@ impl OptimizationRule for TypeCoercionRule {
             } => {
                 let left_node = input[0].node();
                 let fill_value_node = input[2].node();
-                let (left, type_left) = unpack!(get_aexpr_and_type(expr_arena, left_node, schema));
-                let (fill_value, type_fill_value) =
+                let (_, type_left) = unpack!(get_aexpr_and_type(expr_arena, left_node, schema));
+                let (_, type_fill_value) =
                     unpack!(get_aexpr_and_type(expr_arena, fill_value_node, schema));
 
                 unpack!(early_escape(&type_left, &type_fill_value));
+                let is_any = |dt: &DataType| matches!(dt, DataType::Unknown(UnknownKind::Any));
+                if is_any(&type_left) || is_any(&type_fill_value) {
+                    return Ok(None);
+                }
 
-                let super_type = unpack!(get_supertype(&type_left, &type_fill_value));
-                let super_type =
-                    modify_supertype(super_type, left, fill_value, &type_left, &type_fill_value);
+                let function = IRFunctionExpr::ShiftAndFill;
+                let super_type = fill_supertype(&type_left, &type_fill_value, Some(&function));
+                let Some(super_type) = super_type.filter(|st| !is_any(st)) else {
+                    let inputs = [input[0].clone(), input[2].clone()];
+                    raise_supertype(&function, &inputs, schema, expr_arena)?;
+                    unreachable!()
+                };
 
                 let mut input = input.clone();
                 let new_node_left = if type_left != super_type {
@@ -758,6 +824,17 @@ impl OptimizationRule for TypeCoercionRule {
                                 can_cast_to_lossless(&super_type, other)?;
                             }
                         },
+                        CastingRules::FirstArgLosslessOrSupertypeWithWarning => {
+                            for other in &input[1..] {
+                                let other = other.dtype(schema, expr_arena)?;
+                                let Some(st) = fill_supertype(&super_type, other, Some(&function))
+                                else {
+                                    raise_supertype(&function, &input, schema, expr_arena)?;
+                                    unreachable!()
+                                };
+                                super_type = st;
+                            }
+                        },
                     }
 
                     if matches!(super_type, DataType::Unknown(UnknownKind::Any)) {
@@ -804,7 +881,7 @@ impl OptimizationRule for TypeCoercionRule {
                 CastOptions::Strict,
                 |i, dtype| match dtype {
                     DataType::Int64 | DataType::Float64 => Ok(None),
-                    dt if dt.is_integer() => Ok(Some(DataType::Int64)),
+                    dt if dt.is_integer() || dt.is_null() => Ok(Some(DataType::Int64)),
                     dt if dt.is_float() => Ok(Some(DataType::Float64)),
                     dt => polars_bail!(
                         InvalidOperation: "expected integer or float dtype, (got {dt}) in input {i} of duration"
@@ -1030,8 +1107,26 @@ impl OptimizationRule for TypeCoercionRule {
                 let function = function.clone();
                 let mut input = input.clone();
                 let mut changed = false;
-                for (i, is_list) in [(1, old_is_list), (2, new_is_list)] {
+                use crate::plans::projection_height::{
+                    ExprProjectionHeight, aexpr_projection_height_rec,
+                };
+                let mut deprecated = Vec::new();
+                for (i, arg, is_list) in [(1, "old", old_is_list), (2, "new", new_is_list)] {
                     if !is_list {
+                        // A single value or a literal is a list of values either way; a value per
+                        // row of the frame could also be a list per row.
+                        let height = aexpr_projection_height_rec(
+                            input[i].node(),
+                            expr_arena,
+                            &mut Default::default(),
+                            &mut Default::default(),
+                        );
+                        if matches!(
+                            height,
+                            ExprProjectionHeight::Column | ExprProjectionHeight::Unknown
+                        ) {
+                            deprecated.push(format!("`{arg}`"));
+                        }
                         let imploded = expr_arena.add(AExpr::Agg(IRAggExpr::Implode {
                             input: input[i].node(),
                             maintain_order: true,
@@ -1039,6 +1134,18 @@ impl OptimizationRule for TypeCoercionRule {
                         input[i].set_node(imploded);
                         changed = true;
                     }
+                }
+                // @3.0: This needs to happen until 3.0 because we support
+                // `pl.col.a.replace(pl.col.b, pl.col.c)`.
+                if !deprecated.is_empty() {
+                    polars_warn!(
+                        Deprecation,
+                        "`{function}` with a flat expression as {} uses all of its values, which is deprecated.
+Please use `implode` to return to previous behavior.
+
+See https://github.com/pola-rs/polars/issues/31645 for more information.",
+                        deprecated.join(" and ")
+                    );
                 }
                 changed.then_some(AExpr::Function {
                     function,
@@ -1604,9 +1711,41 @@ fn inline_implode(expr: Node, expr_arena: &mut Arena<AExpr>) -> PolarsResult<Opt
     Ok(out)
 }
 
+/// The dtype that a fill operation casts its input and fill value to: the input dtype if the fill
+/// value can be cast to it losslessly, otherwise their supertype. Except for a `Null` input, using
+/// the supertype is deprecated and emits a warning if `function` is given.
+pub(crate) fn fill_supertype(
+    type_input: &DataType,
+    type_fill: &DataType,
+    function: Option<&IRFunctionExpr>,
+) -> Option<DataType> {
+    if can_cast_to_lossless(type_input, type_fill).is_ok() {
+        return Some(type_input.clone());
+    }
+    // @3.0: Raise instead of casting to the supertype, unless the input is `Null`.
+    let st = get_supertype(type_input, type_fill)?
+        .materialize_unknown(true)
+        .ok()?;
+    if let Some(function) = function
+        && st.is_known()
+        && !type_input.is_null()
+    {
+        polars_warn!(
+            Deprecation,
+            "'{function}' casts the input ({type_input}) and fill value ({type_fill}) to their \
+            supertype ({st}) because the fill value cannot be cast losslessly to the input type. \
+            This is deprecated and will raise an error in 3.0. Cast the input or the fill value \
+            explicitly."
+        );
+    }
+    Some(st)
+}
+
 /// Can we cast the `from` dtype to the `to` dtype without losing information?
 fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
     let can_cast = match (to, from) {
+        #[cfg(feature = "dtype-union")]
+        (DataType::Union(_), DataType::Union(_)) => from.widens_to(to),
         (a, b) if a == b => true,
         (_, DataType::Null) => true,
         // Here we know the exact value, so we can report it to the user if it
@@ -1647,10 +1786,8 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
             | DataType::Int16
             | DataType::Int32,
         ) => true,
-        // When casting unknown float to Float32 we can't tell if the value will
-        // fit, so can't do anything. When casting to Float64 we can assume
-        // it'll work since presumably it's no larger than a f64 in practice.
-        (DataType::Float64, DataType::Unknown(UnknownKind::Float)) => true,
+        // A float literal has no fixed width, so it takes the width of any float type.
+        (to, DataType::Unknown(UnknownKind::Float)) if to.is_float() => true,
         // Handles both String and UnknownKind::Str:
         (DataType::String, from) => from.is_string(),
         (to, from) if to.is_primitive_numeric() && from.is_primitive_numeric() => {
@@ -1680,10 +1817,11 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
             max_int_value >= dt.max().unwrap().value().extract::<i128>().unwrap()
                 && min_int_value <= dt.min().unwrap().value().extract::<i128>().unwrap()
         },
-        // Can't check for more granular time_unit in less-granular time_unit
-        // data, or we'll cast away valid/necessary precision (eg: nanosecs to
-        // millisecs):
-        (DataType::Datetime(to_unit, _), DataType::Datetime(from_unit, _)) => to_unit <= from_unit,
+        // The target unit must be at least as fine as the source unit. A cast
+        // between naive and time zone aware datetimes changes their meaning.
+        (DataType::Datetime(to_unit, to_tz), DataType::Datetime(from_unit, from_tz)) => {
+            to_unit <= from_unit && to_tz.is_some() == from_tz.is_some()
+        },
         (DataType::Duration(to_unit), DataType::Duration(from_unit)) => to_unit <= from_unit,
         (DataType::List(to), DataType::List(from)) => return can_cast_to_lossless(to, from),
         #[cfg(feature = "dtype-array")]
@@ -1705,8 +1843,10 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
             if to_fields.len() != from_fields.len() {
                 false
             } else {
-                return to_fields.iter().zip(from_fields.iter()).try_for_each(
-                    |(to_field, from_field)| {
+                return to_fields
+                    .iter_field_refs()
+                    .zip(from_fields.iter_field_refs())
+                    .try_for_each(|(to_field, from_field)| {
                         polars_ensure!(
                             to_field.name == from_field.name,
                             InvalidOperation:
@@ -1714,9 +1854,8 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
                             from,
                             to
                         );
-                        can_cast_to_lossless(&to_field.dtype, &from_field.dtype)
-                    },
-                );
+                        can_cast_to_lossless(to_field.dtype, from_field.dtype)
+                    });
             }
         },
         _ => false,

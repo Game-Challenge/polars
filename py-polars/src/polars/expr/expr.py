@@ -74,6 +74,7 @@ from polars.expr.meta import ExprMetaNameSpace
 from polars.expr.name import ExprNameNameSpace
 from polars.expr.string import ExprStringNameSpace
 from polars.expr.struct import ExprStructNameSpace
+from polars.expr.union import ExprUnionNameSpace
 from polars.meta import thread_pool_size
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
@@ -177,6 +178,7 @@ class Expr(metaclass=_Meta):
         "name",
         "str",
         "struct",
+        "union",
     }
 
     @property
@@ -319,6 +321,15 @@ class Expr(metaclass=_Meta):
         See the individual method pages for full details.
         """
         return ExprMapNameSpace(self)
+
+    @property
+    def union(self) -> ExprUnionNameSpace:
+        """
+        Create an object namespace of all union related expressions.
+
+        See the individual method pages for full details.
+        """
+        return ExprUnionNameSpace(self)
 
     @property
     def ext(self) -> ExprExtensionNameSpace:
@@ -555,9 +566,13 @@ class Expr(metaclass=_Meta):
 
         def function(s: Series) -> Series:  # pragma: no cover
             args: list[Any] = []
-            for i, expr in enumerate(exprs):
+            # The struct holds only the expression inputs, so its field index
+            # skips the constants.
+            field_index = 0
+            for expr in exprs:
                 if expr[1] and num_expr > 1:
-                    args.append(s.struct[i])
+                    args.append(s.struct[field_index])
+                    field_index += 1
                 elif expr[1]:
                     args.append(s)
                 else:
@@ -2209,7 +2224,7 @@ class Expr(metaclass=_Meta):
 
         Can return multiple Values.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -2922,7 +2937,7 @@ class Expr(metaclass=_Meta):
 
         .. math:: a[i-1] < v <= a[i]
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Parameters
         ----------
@@ -4680,7 +4695,7 @@ class Expr(metaclass=_Meta):
         """
         Get mask of unique values.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Examples
         --------
@@ -4763,7 +4778,7 @@ class Expr(metaclass=_Meta):
         """
         Return a boolean mask indicating duplicated values.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Returns
         -------
@@ -5234,7 +5249,7 @@ class Expr(metaclass=_Meta):
         """
         Bin values into discrete intervals delimited by quantiles of the data.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. warning::
             This functionality is considered **experimental**. It may be removed or
@@ -5440,7 +5455,7 @@ class Expr(metaclass=_Meta):
         The ID starts at 0 and increases by one each time the value of the column
         changes.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Returns
         -------
@@ -7603,7 +7618,7 @@ class Expr(metaclass=_Meta):
             print(fmt.format(s))
             return s
 
-        return self.map_batches(inspect, return_dtype=F.dtype_of(self))
+        return self.map_batches(inspect, return_dtype=F.self_dtype())
 
     def interpolate(self, method: InterpolationMethod = "linear") -> Expr:
         """
@@ -12209,7 +12224,7 @@ class Expr(metaclass=_Meta):
         This method differs from `value_counts` in that it does not return the
         values, only the counts and might be faster
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Examples
         --------
@@ -12361,7 +12376,7 @@ class Expr(metaclass=_Meta):
         NaN. With `normalize=True`, input that sums to zero (including empty,
         all-null and all-zero input) gives NaN; with `normalize=False` it gives 0.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -12496,7 +12511,7 @@ class Expr(metaclass=_Meta):
         """
         Bin values into buckets and count their occurrences.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         .. warning::
             This functionality is considered **unstable**. It may be changed

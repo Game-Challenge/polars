@@ -1,7 +1,8 @@
 ## Fork 同步记录 · 2026-12-22
 
 - 同步前的 Fork 提交为 [`0fd1cd14130cbd99a808dc2613c27005541673a0`](https://github.com/pola-rs/polars/commit/0fd1cd14130cbd99a808dc2613c27005541673a0)。
-- 当前基于正式发布版 py-2.2.0，对应提交为 [`08b2814ce6386c0efe0fea512912353f42a8b7b6`](https://github.com/pola-rs/polars/commit/08b2814ce6386c0efe0fea512912353f42a8b7b6)。
+- 回溯版本采用正式发布版 py-2.2.0，对应提交为 [`08b2814ce6386c0efe0fea512912353f42a8b7b6`](https://github.com/pola-rs/polars/commit/08b2814ce6386c0efe0fea512912353f42a8b7b6)。
+- 当前代码已同步至 pola-rs/polars 的 main 分支提交 [`584857ce277d12d97fe4a4b3c5f5b12e41724a54`](https://github.com/pola-rs/polars/commit/584857ce277d12d97fe4a4b3c5f5b12e41724a54)。除本段记录外，文件内容与该提交一致。
 
 ----
 
@@ -67,7 +68,8 @@ fast, easy to use and expressive. Key features are:
   [Apache Arrow Columnar Format](https://arrow.apache.org/docs/format/Columnar.html) for zero-copy
   data sharing
 
-To learn more, read the [user guide](https://docs.pola.rs/).
+To learn more, read the [user guide](https://docs.pola.rs/) or install this
+[skill](https://github.com/polars-inc/skills/tree/main/skills/polars) in your coding agent.
 
 ## Polars in action
 

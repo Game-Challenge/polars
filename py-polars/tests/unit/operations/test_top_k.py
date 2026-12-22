@@ -403,6 +403,7 @@ def test_top_k_empty() -> None:
     assert_frame_equal(df.select([pl.col("test").top_k(2)]), df)
 
 
+@pytest.mark.slow
 @given(s=series(excluded_dtypes=[pl.Null, pl.Struct]), should_sort=booleans())
 def test_top_k_nulls(s: pl.Series, should_sort: bool) -> None:
     if should_sort:
@@ -441,6 +442,7 @@ def test_top_k_descending_removed() -> None:
         pl.col("a").top_k_by("b", descending=True)  # type: ignore[call-arg]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("sort_function"),
     [
@@ -645,6 +647,13 @@ def test_top_k_union_null() -> None:
         pl.DataFrame({"a": [1, 2, 3, None, None]}, schema={"a": pl.Int64}),
         check_row_order=False,
     )
+
+
+def test_top_k_dynamic_k_input_done_first() -> None:
+    lf = pl.LazyFrame({"x": [1, 2, 3]})
+    empty = pl.LazyFrame({"x": []}, schema={"x": pl.Int64})
+    out = lf.join(empty, on="x").select(pl.col.x.top_k(pl.len() + 1)).collect()
+    assert_frame_equal(out, pl.DataFrame({"x": []}, schema={"x": pl.Int64}))
 
 
 def test_top_k_dyn_pred_pushdown() -> None:

@@ -217,6 +217,43 @@ pl.scan_csv("hf://...").collect()
 
 
 @pytest.mark.parametrize(
+    "write",
+    [
+        lambda lf, path: lf.sink_parquet(f"{path}.parquet"),
+        lambda lf, path: lf.filter(False).sink_csv(pl.PartitionBy(path, key="a")),
+        lambda lf, path: lf.collect().write_parquet(f"{path}.parquet"),
+        lambda lf, path: lf.collect().write_csv(f"{path}.csv"),
+    ],
+    ids=["sink", "partitioned_empty", "write_parquet", "write_csv"],
+)
+def test_write_hf_raises(write: Any) -> None:
+    lf = pl.LazyFrame({"a": [1]})
+    with pytest.raises(
+        pl.exceptions.InvalidOperationError,
+        match="writing to Hugging Face is not supported",
+    ):
+        write(lf, "hf://datasets/ns/name/out")
+
+
+def test_partitioned_sink_hf_base_to_writable() -> None:
+    buf = io.BytesIO()
+    pl.LazyFrame({"a": [1]}).sink_csv(
+        pl.PartitionBy(
+            "hf://datasets/ns/name/out", key="a", file_path_provider=lambda _: buf
+        )
+    )
+    assert buf.getvalue() == b"a\n1\n"
+
+
+def test_read_parquet_metadata_hf_raises() -> None:
+    with pytest.raises(
+        pl.exceptions.InvalidOperationError,
+        match="unresolved Hugging Face path",
+    ):
+        pl.read_parquet_metadata("hf://datasets/ns/name/x.parquet")
+
+
+@pytest.mark.parametrize(
     "func",
     [
         pl.read_parquet,
@@ -359,6 +396,19 @@ def test_scan_ndjson_http_empty_file_range_ignored() -> None:
         ).collect()
 
     assert_frame_equal(out, pl.DataFrame(schema={"a": pl.Int64}))
+
+
+@pytest.mark.slow
+def test_scan_ndjson_http_extra_key_error_omits_query_29330() -> None:
+    # A signed URL's query string carries credentials.
+    data = b'{"a": 1}\n{"a": 2, "b": 3}\n'
+    files = {"/a.ndjson": data, "/a.ndjson?X-Amz-Signature=secret": data}
+    with _http_file_server(files) as (endpoint, _):
+        url = f"{endpoint}/a.ndjson?X-Amz-Signature=secret"
+        with pytest.raises(pl.exceptions.ComputeError) as exc:
+            pl.scan_ndjson(url, infer_schema_length=1).collect()
+    assert f"in file '{endpoint}/a.ndjson'," in str(exc.value)
+    assert "secret" not in str(exc.value)
 
 
 @pytest.mark.slow
